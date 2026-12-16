@@ -3,25 +3,28 @@ use std::io;
 use ratatui::{
     DefaultTerminal, Frame,
     crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Position, Rect},
+    layout::{Alignment, Constraint, Layout, Position, Rect},
     text::Line,
-    widgets::{Block, BorderType, List, ListItem, ListState, Paragraph},
+    widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph},
 };
 
 use crate::db::{Snippet, Store};
+use crate::editor::TextBuffer;
 use crate::theme;
 
 const TAB_WIDTH: usize = 4;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
     Title,
     Body,
 }
 
 struct Form {
-    title: String,
-    body: String,
+    /// Id of the snippet being edited, or `None` when creating a new one.
+    editing: Option<i64>,
+    title: TextBuffer,
+    body: TextBuffer,
     focus: Field,
 }
 
@@ -34,13 +37,23 @@ enum FormAction {
 impl Form {
     fn new() -> Self {
         Self {
-            title: String::new(),
-            body: String::new(),
+            editing: None,
+            title: TextBuffer::new(),
+            body: TextBuffer::new(),
             focus: Field::Title,
         }
     }
 
-    fn focused_text(&mut self) -> &mut String {
+    fn edit(snippet: &Snippet) -> Self {
+        Self {
+            editing: Some(snippet.id),
+            title: TextBuffer::from_text(&snippet.title),
+            body: TextBuffer::from_text(&snippet.body),
+            focus: Field::Body,
+        }
+    }
+
+    fn focused(&mut self) -> &mut TextBuffer {
         match self.focus {
             Field::Title => &mut self.title,
             Field::Body => &mut self.body,
@@ -53,17 +66,29 @@ impl Form {
             KeyCode::Esc => return FormAction::Cancel,
             KeyCode::Char('s') if ctrl => return FormAction::Save,
             KeyCode::BackTab => self.focus = Field::Title,
-            KeyCode::Tab | KeyCode::Enter if self.focus == Field::Title => {
+            KeyCode::Tab | KeyCode::Enter | KeyCode::Down if self.focus == Field::Title => {
                 self.focus = Field::Body;
             }
-            KeyCode::Tab => self.body.push_str(&" ".repeat(TAB_WIDTH)),
-            KeyCode::Enter => self.body.push('\n'),
-            KeyCode::Backspace => {
-                self.focused_text().pop();
+            KeyCode::Up if self.focus == Field::Body && self.body.cursor_row() == 0 => {
+                self.focus = Field::Title;
             }
+            KeyCode::Tab => {
+                for _ in 0..TAB_WIDTH {
+                    self.body.insert_char(' ');
+                }
+            }
+            KeyCode::Enter => self.body.insert_newline(),
+            KeyCode::Backspace => self.focused().backspace(),
+            KeyCode::Delete => self.focused().delete(),
+            KeyCode::Left => self.focused().move_left(),
+            KeyCode::Right => self.focused().move_right(),
+            KeyCode::Up => self.focused().move_up(),
+            KeyCode::Down => self.focused().move_down(),
+            KeyCode::Home => self.focused().move_home(),
+            KeyCode::End => self.focused().move_end(),
             // AltGr is reported as Ctrl+Alt on Windows, so it must still type.
             KeyCode::Char(c) if !ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
-                self.focused_text().push(c);
+                self.focused().insert_char(c);
             }
             _ => {}
         }
@@ -73,7 +98,8 @@ impl Form {
 
 enum Mode {
     Browse,
-    Create(Form),
+    Form(Form),
+    ConfirmDelete(i64),
 }
 
 pub struct App {
@@ -156,7 +182,12 @@ impl App {
             return;
         }
         let action = match &mut self.mode {
-            Mode::Create(form) => form.handle_key(key),
+            Mode::Form(form) => form.handle_key(key),
+            Mode::ConfirmDelete(id) => {
+                let id = *id;
+                self.handle_confirm_delete_key(id, key);
+                return;
+            }
             Mode::Browse => {
                 self.handle_browse_key(key);
                 return;
@@ -168,16 +199,34 @@ impl App {
                 self.mode = Mode::Browse;
                 self.status = None;
             }
-            FormAction::Save => self.save_new_snippet(),
+            FormAction::Save => self.save_snippet(),
         }
+    }
+
+    fn selected_snippet(&self) -> Option<&Snippet> {
+        self.list_state
+            .selected()
+            .and_then(|i| self.snippets.get(i))
     }
 
     fn handle_browse_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Char('n') => {
-                self.mode = Mode::Create(Form::new());
+                self.mode = Mode::Form(Form::new());
                 self.status = None;
+            }
+            KeyCode::Char('e') | KeyCode::Enter => {
+                if let Some(snippet) = self.selected_snippet() {
+                    self.mode = Mode::Form(Form::edit(snippet));
+                    self.status = None;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(snippet) = self.selected_snippet() {
+                    self.mode = Mode::ConfirmDelete(snippet.id);
+                    self.status = None;
+                }
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
@@ -185,16 +234,39 @@ impl App {
         }
     }
 
-    fn save_new_snippet(&mut self) {
-        let Mode::Create(form) = &self.mode else {
+    fn handle_confirm_delete_key(&mut self, id: i64, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('y') => {
+                self.mode = Mode::Browse;
+                match self.store.delete(id) {
+                    Ok(()) => {
+                        self.status = None;
+                        self.reload(None);
+                    }
+                    Err(e) => self.status = Some(format!("Could not delete snippet: {e}")),
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Browse,
+            _ => {}
+        }
+    }
+
+    fn save_snippet(&mut self) {
+        let Mode::Form(form) = &self.mode else {
             return;
         };
-        let title = form.title.trim();
+        let title = form.title.text();
+        let title = title.trim();
         if title.is_empty() {
             self.status = Some("Title cannot be empty".into());
             return;
         }
-        match self.store.insert(title, &form.body) {
+        let body = form.body.text();
+        let saved = match form.editing {
+            Some(id) => self.store.update(id, title, &body).map(|()| id),
+            None => self.store.insert(title, &body),
+        };
+        match saved {
             Ok(id) => {
                 self.mode = Mode::Browse;
                 self.status = None;
@@ -212,8 +284,9 @@ impl App {
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
         let hint = match &self.mode {
-            Mode::Browse => "n: new  ↑/↓ j/k: move  q/Esc: quit",
-            Mode::Create(_) => "Ctrl+S: save  Esc: cancel  Tab: next field  Shift+Tab: title",
+            Mode::Browse => "n: new  e: edit  d: delete  ↑/↓ j/k: move  q/Esc: quit",
+            Mode::Form(_) => "Ctrl+S: save  Esc: cancel  Tab: next field  Shift+Tab: title",
+            Mode::ConfirmDelete(_) => "y: delete  n/Esc: cancel",
         };
         let footer_text = match &self.status {
             Some(message) => Paragraph::new(message.as_str()).style(theme::error()),
@@ -221,10 +294,15 @@ impl App {
         };
         frame.render_widget(footer_text, footer);
 
-        if let Mode::Create(form) = &self.mode {
+        if let Mode::Form(form) = &self.mode {
             render_form(frame, main, form);
-        } else {
-            self.render_browser(frame, main);
+            return;
+        }
+        self.render_browser(frame, main);
+        if let Mode::ConfirmDelete(id) = self.mode
+            && let Some(snippet) = self.snippets.iter().find(|s| s.id == id)
+        {
+            render_confirm_delete(frame, main, &snippet.title);
         }
     }
 
@@ -277,39 +355,83 @@ fn render_form(frame: &mut Frame, area: Rect, form: &Form) {
     let [title_area, body_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).areas(area);
 
-    frame.render_widget(
-        Paragraph::new(form.title.as_str())
-            .style(theme::base())
-            .block(panel("Title", form.focus == Field::Title)),
+    render_field(
+        frame,
         title_area,
+        "Title",
+        &form.title,
+        form.focus == Field::Title,
     );
-
-    // Keep the end of the body visible once it grows past the box.
-    let body_lines = form.body.split('\n').count();
-    let visible_lines = body_area.height.saturating_sub(2) as usize;
-    let scroll = body_lines.saturating_sub(visible_lines);
-    frame.render_widget(
-        Paragraph::new(form.body.as_str())
-            .style(theme::base())
-            .scroll((scroll as u16, 0))
-            .block(panel("Body", form.focus == Field::Body)),
+    render_field(
+        frame,
         body_area,
+        "Body",
+        &form.body,
+        form.focus == Field::Body,
+    );
+}
+
+/// Renders an editable field, scrolling so the cursor stays visible, and
+/// places the terminal cursor there when the field has focus.
+fn render_field(frame: &mut Frame, area: Rect, title: &str, buffer: &TextBuffer, focused: bool) {
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let scroll_y = buffer
+        .cursor_row()
+        .saturating_sub(inner_height.saturating_sub(1));
+    let scroll_x = buffer
+        .cursor_width()
+        .saturating_sub(inner_width.saturating_sub(1));
+
+    let lines: Vec<Line> = buffer
+        .lines()
+        .iter()
+        .map(|line| Line::raw(line.as_str()))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme::base())
+            .scroll((scroll_y as u16, scroll_x as u16))
+            .block(panel(title, focused)),
+        area,
     );
 
-    let (field_area, column, row) = match form.focus {
-        Field::Title => (title_area, form.title.chars().count(), 0),
-        Field::Body => {
-            let last_line = form.body.rsplit('\n').next().unwrap_or_default();
-            (
-                body_area,
-                last_line.chars().count(),
-                body_lines - 1 - scroll,
-            )
-        }
-    };
-    let x = (field_area.x + 1 + column as u16).min(field_area.right().saturating_sub(2));
-    let y = field_area.y + 1 + row as u16;
-    frame.set_cursor_position(Position::new(x, y));
+    if focused {
+        let x = area.x + 1 + (buffer.cursor_width() - scroll_x) as u16;
+        let y = area.y + 1 + (buffer.cursor_row() - scroll_y) as u16;
+        frame.set_cursor_position(Position::new(x, y));
+    }
+}
+
+fn render_confirm_delete(frame: &mut Frame, area: Rect, title: &str) {
+    let dialog = centered(area, 50, 5);
+    frame.render_widget(Clear, dialog);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::raw(format!("Delete \"{title}\"?")),
+            Line::styled("y: delete   n/Esc: cancel", theme::hint()),
+        ])
+        .alignment(Alignment::Center)
+        .style(theme::base())
+        .block(panel("Delete snippet", true)),
+        dialog,
+    );
+}
+
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let [_, row, _] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(height.min(area.height)),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let [_, cell, _] = Layout::horizontal([
+        Constraint::Fill(1),
+        Constraint::Length(width.min(area.width)),
+        Constraint::Fill(1),
+    ])
+    .areas(row);
+    cell
 }
 
 #[cfg(test)]
@@ -403,7 +525,7 @@ mod tests {
         tap(&mut app, KeyCode::Char('n'));
         save(&mut app);
 
-        assert!(matches!(app.mode, Mode::Create(_)));
+        assert!(matches!(app.mode, Mode::Form(_)));
         assert_eq!(app.status.as_deref(), Some("Title cannot be empty"));
         assert!(app.snippets.is_empty());
     }
@@ -418,6 +540,144 @@ mod tests {
         assert!(matches!(app.mode, Mode::Browse));
         assert!(!app.should_quit);
         assert!(app.snippets.is_empty());
+    }
+
+    #[test]
+    fn edits_text_at_the_cursor_position() {
+        let mut app = app();
+        create_snippet(&mut app, "alpha", &["one", "two"]);
+
+        tap(&mut app, KeyCode::Char('e'));
+        tap(&mut app, KeyCode::Up);
+        type_text(&mut app, "!");
+        tap(&mut app, KeyCode::Home);
+        type_text(&mut app, ">");
+        save(&mut app);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.snippets.len(), 1);
+        assert_eq!(app.snippets[0].title, "alpha");
+        assert_eq!(app.snippets[0].body, ">one!\ntwo");
+    }
+
+    #[test]
+    fn renaming_keeps_the_snippet_selected() {
+        let mut app = app();
+        create_snippet(&mut app, "b", &["2"]);
+        create_snippet(&mut app, "a", &["1"]);
+        assert_eq!(app.list_state.selected(), Some(0));
+
+        tap(&mut app, KeyCode::Char('e'));
+        tap(&mut app, KeyCode::BackTab);
+        tap(&mut app, KeyCode::Backspace);
+        type_text(&mut app, "z");
+        save(&mut app);
+
+        assert_eq!(app.snippets[1].title, "z");
+        assert_eq!(app.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn cancelling_an_edit_leaves_the_snippet_unchanged() {
+        let mut app = app();
+        create_snippet(&mut app, "keep", &["body"]);
+
+        tap(&mut app, KeyCode::Char('e'));
+        type_text(&mut app, "junk");
+        tap(&mut app, KeyCode::Esc);
+
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.snippets[0].body, "body");
+        assert_eq!(app.store.list().unwrap()[0].body, "body");
+    }
+
+    #[test]
+    fn arrow_keys_move_between_the_title_and_body() {
+        let mut app = app();
+        tap(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "t");
+        tap(&mut app, KeyCode::Down);
+        assert!(matches!(&app.mode, Mode::Form(f) if f.focus == Field::Body));
+        tap(&mut app, KeyCode::Up);
+        type_text(&mut app, "x");
+
+        let Mode::Form(form) = &app.mode else {
+            panic!("expected the form to stay open");
+        };
+        assert_eq!(form.focus, Field::Title);
+        assert_eq!(form.title.text(), "tx");
+    }
+
+    #[test]
+    fn delete_requires_confirmation() {
+        let mut app = app();
+        create_snippet(&mut app, "a", &["1"]);
+        create_snippet(&mut app, "b", &["2"]);
+
+        tap(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.mode, Mode::ConfirmDelete(_)));
+        tap(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::ConfirmDelete(_)));
+        tap(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.snippets.len(), 2);
+
+        tap(&mut app, KeyCode::Char('d'));
+        tap(&mut app, KeyCode::Char('y'));
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(app.snippets.len(), 1);
+        assert_eq!(app.snippets[0].title, "a");
+        assert_eq!(app.list_state.selected(), Some(0));
+        assert_eq!(app.store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn deleting_the_last_snippet_clears_the_selection() {
+        let mut app = app();
+        create_snippet(&mut app, "only", &["x"]);
+
+        tap(&mut app, KeyCode::Char('d'));
+        tap(&mut app, KeyCode::Char('y'));
+
+        assert!(app.snippets.is_empty());
+        assert_eq!(app.list_state.selected(), None);
+    }
+
+    #[test]
+    fn edit_and_delete_do_nothing_without_a_selection() {
+        let mut app = app();
+        tap(&mut app, KeyCode::Char('e'));
+        tap(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn delete_dialog_names_the_snippet() {
+        let mut app = app();
+        create_snippet(&mut app, "greeting", &["hi"]);
+        tap(&mut app, KeyCode::Char('d'));
+
+        assert!(text_of(&screen(&mut app, 80, 12)).contains("Delete \"greeting\"?"));
+    }
+
+    #[test]
+    fn editing_a_long_snippet_keeps_the_cursor_inside_the_field() {
+        let mut app = app();
+        create_snippet(&mut app, "long", &["first"]);
+        tap(&mut app, KeyCode::Char('e'));
+        for i in 0..30 {
+            tap(&mut app, KeyCode::Enter);
+            type_text(&mut app, &format!("line {i} {}", "x".repeat(60)));
+        }
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        // 40 columns leave 38 inside the border, so the cursor sits on the last
+        // one. The body box spans rows 3..11, so the cursor is on its last row.
+        terminal
+            .backend_mut()
+            .assert_cursor_position(Position::new(38, 9));
     }
 
     #[test]

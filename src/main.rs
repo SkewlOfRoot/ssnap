@@ -1,5 +1,6 @@
 mod app;
 mod db;
+mod editor;
 mod theme;
 
 use std::{env, error::Error, fs, io, path::PathBuf};

@@ -31,10 +31,8 @@ The database is `snippets.db` in the platform's user data directory under
    Linux, quit cleanly, and restore the terminal on exit.
 2. **SQLite persistence (done):** Create and browse snippets and verify that
    they remain available after restarting.
-   - Known limitation: the create form only supports appending and
-     backspacing; cursor movement comes with milestone 3.
-3. **Editing and deletion:** Edit multiline snippets in the TUI, cancel edits
-   without saving, and confirm before deleting.
+3. **Editing and deletion (done):** Edit multiline snippets in the TUI with
+   cursor movement, cancel edits without saving, and confirm before deleting.
 4. **Search and reliability:** Filter by title or content case-insensitively
    and clearly report database errors.
 

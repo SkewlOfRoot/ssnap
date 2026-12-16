@@ -1390,6 +1390,7 @@ dependencies = [
  "ratatui",
  "rusqlite",
  "tempfile",
+ "unicode-width",
 ]
 
 [[package]]

@@ -42,6 +42,24 @@ impl Store {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Updates a snippet; fails with `QueryReturnedNoRows` if it no longer exists.
+    pub fn update(&self, id: i64, title: &str, body: &str) -> rusqlite::Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE snippets SET title = ?1, body = ?2 WHERE id = ?3",
+            (title, body, id),
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM snippets WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// All snippets, ordered by title (case-insensitive) and then creation order.
     pub fn list(&self) -> rusqlite::Result<Vec<Snippet>> {
         let mut stmt = self
@@ -74,6 +92,25 @@ mod tests {
             vec![a, b]
         );
         assert_eq!(snippets[1].body, "two\nlines");
+    }
+
+    #[test]
+    fn updates_and_deletes_snippets() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.insert("old", "old body").unwrap();
+        let other = store.insert("other", "x").unwrap();
+
+        store.update(id, "new", "new\nbody").unwrap();
+        let snippets = store.list().unwrap();
+        assert_eq!(snippets[0].title, "new");
+        assert_eq!(snippets[0].body, "new\nbody");
+
+        store.delete(id).unwrap();
+        let remaining = store.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, other);
+
+        assert!(store.update(id, "gone", "").is_err());
     }
 
     #[test]
