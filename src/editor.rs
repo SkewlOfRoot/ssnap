@@ -32,6 +32,10 @@ impl TextBuffer {
         self.lines.join("\n")
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.lines.len() == 1 && self.lines[0].is_empty()
+    }
+
     pub fn lines(&self) -> &[String] {
         &self.lines
     }

@@ -1,4 +1,4 @@
-use std::io;
+use std::{borrow::Cow, io};
 
 use ratatui::{
     DefaultTerminal, Frame,
@@ -78,33 +78,50 @@ impl Form {
                 }
             }
             KeyCode::Enter => self.body.insert_newline(),
-            KeyCode::Backspace => self.focused().backspace(),
-            KeyCode::Delete => self.focused().delete(),
-            KeyCode::Left => self.focused().move_left(),
-            KeyCode::Right => self.focused().move_right(),
             KeyCode::Up => self.focused().move_up(),
             KeyCode::Down => self.focused().move_down(),
-            KeyCode::Home => self.focused().move_home(),
-            KeyCode::End => self.focused().move_end(),
-            // AltGr is reported as Ctrl+Alt on Windows, so it must still type.
-            KeyCode::Char(c) if !ctrl || key.modifiers.contains(KeyModifiers::ALT) => {
-                self.focused().insert_char(c);
+            _ => {
+                apply_edit_key(self.focused(), key);
             }
-            _ => {}
         }
         FormAction::None
     }
 }
 
+/// Applies a single-line editing key (typing, deleting, horizontal movement)
+/// to `buffer`. Returns whether the key was an editing key.
+fn apply_edit_key(buffer: &mut TextBuffer, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace => buffer.backspace(),
+        KeyCode::Delete => buffer.delete(),
+        KeyCode::Left => buffer.move_left(),
+        KeyCode::Right => buffer.move_right(),
+        KeyCode::Home => buffer.move_home(),
+        KeyCode::End => buffer.move_end(),
+        // AltGr is reported as Ctrl+Alt on Windows, so it must still type.
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            buffer.insert_char(c);
+        }
+        _ => return false,
+    }
+    true
+}
+
 enum Mode {
     Browse,
+    Search,
     Form(Form),
     ConfirmDelete(i64),
 }
 
 pub struct App {
     store: Store,
+    /// Snippets matching `query`, in display order.
     snippets: Vec<Snippet>,
+    query: TextBuffer,
     list_state: ListState,
     mode: Mode,
     status: Option<String>,
@@ -116,6 +133,7 @@ impl App {
         let mut app = Self {
             store,
             snippets: Vec::new(),
+            query: TextBuffer::new(),
             list_state: ListState::default(),
             mode: Mode::Browse,
             status: None,
@@ -144,22 +162,52 @@ impl App {
         Ok(())
     }
 
-    /// Reloads snippets from the store, selecting `select_id` if given and
-    /// otherwise keeping the current position.
+    /// Reloads snippets matching the current query, selecting `select_id` if
+    /// given and otherwise keeping the current position. If loading fails the
+    /// list on screen is kept and the error is reported.
     fn reload(&mut self, select_id: Option<i64>) {
-        match self.store.list() {
-            Ok(snippets) => self.snippets = snippets,
+        let all = match self.store.list() {
+            Ok(snippets) => snippets,
             Err(e) => {
                 self.status = Some(format!("Could not load snippets: {e}"));
                 return;
             }
-        }
+        };
+        let query = self.query.text().to_lowercase();
+        self.snippets = all
+            .into_iter()
+            .filter(|snippet| matches_query(snippet, &query))
+            .collect();
         let selected = select_id
             .and_then(|id| self.snippets.iter().position(|s| s.id == id))
             .or(self.list_state.selected())
             .map(|i| i.min(self.snippets.len().saturating_sub(1)))
             .filter(|_| !self.snippets.is_empty());
         self.list_state.select(selected);
+    }
+
+    /// Re-applies the query and selects the first match.
+    fn apply_query(&mut self) {
+        self.reload(None);
+        self.list_state.select(if self.snippets.is_empty() {
+            None
+        } else {
+            Some(0)
+        });
+    }
+
+    fn clear_query(&mut self) {
+        self.query = TextBuffer::new();
+        self.apply_query();
+    }
+
+    /// Reloads and selects `id`, dropping the query if it hides that snippet.
+    fn show_snippet(&mut self, id: i64) {
+        self.reload(Some(id));
+        if !self.query.is_empty() && !self.snippets.iter().any(|s| s.id == id) {
+            self.query = TextBuffer::new();
+            self.reload(Some(id));
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -181,11 +229,17 @@ impl App {
             self.should_quit = true;
             return;
         }
+        // A message stays visible until the next key press.
+        self.status = None;
         let action = match &mut self.mode {
             Mode::Form(form) => form.handle_key(key),
             Mode::ConfirmDelete(id) => {
                 let id = *id;
                 self.handle_confirm_delete_key(id, key);
+                return;
+            }
+            Mode::Search => {
+                self.handle_search_key(key);
                 return;
             }
             Mode::Browse => {
@@ -195,10 +249,7 @@ impl App {
         };
         match action {
             FormAction::None => {}
-            FormAction::Cancel => {
-                self.mode = Mode::Browse;
-                self.status = None;
-            }
+            FormAction::Cancel => self.mode = Mode::Browse,
             FormAction::Save => self.save_snippet(),
         }
     }
@@ -211,21 +262,19 @@ impl App {
 
     fn handle_browse_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('n') => {
-                self.mode = Mode::Form(Form::new());
-                self.status = None;
-            }
+            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Esc if self.query.is_empty() => self.should_quit = true,
+            KeyCode::Esc => self.clear_query(),
+            KeyCode::Char('/' | 's') => self.mode = Mode::Search,
+            KeyCode::Char('n') => self.mode = Mode::Form(Form::new()),
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some(snippet) = self.selected_snippet() {
                     self.mode = Mode::Form(Form::edit(snippet));
-                    self.status = None;
                 }
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(snippet) = self.selected_snippet() {
                     self.mode = Mode::ConfirmDelete(snippet.id);
-                    self.status = None;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
@@ -234,15 +283,31 @@ impl App {
         }
     }
 
+    fn handle_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.mode = Mode::Browse;
+                self.clear_query();
+            }
+            KeyCode::Enter => self.mode = Mode::Browse,
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Up => self.move_selection(-1),
+            _ => {
+                let before = self.query.text();
+                apply_edit_key(&mut self.query, key);
+                if self.query.text() != before {
+                    self.apply_query();
+                }
+            }
+        }
+    }
+
     fn handle_confirm_delete_key(&mut self, id: i64, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') => {
                 self.mode = Mode::Browse;
                 match self.store.delete(id) {
-                    Ok(()) => {
-                        self.status = None;
-                        self.reload(None);
-                    }
+                    Ok(()) => self.reload(None),
                     Err(e) => self.status = Some(format!("Could not delete snippet: {e}")),
                 }
             }
@@ -266,11 +331,11 @@ impl App {
             Some(id) => self.store.update(id, title, &body).map(|()| id),
             None => self.store.insert(title, &body),
         };
+        // On failure the form stays open so nothing typed is lost.
         match saved {
             Ok(id) => {
                 self.mode = Mode::Browse;
-                self.status = None;
-                self.reload(Some(id));
+                self.show_snippet(id);
             }
             Err(e) => self.status = Some(format!("Could not save snippet: {e}")),
         }
@@ -284,7 +349,13 @@ impl App {
             Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
 
         let hint = match &self.mode {
-            Mode::Browse => "n: new  e: edit  d: delete  ↑/↓ j/k: move  q/Esc: quit",
+            Mode::Browse if self.query.is_empty() => {
+                "n: new  e: edit  d: delete  s or /: search  ↑/↓ j/k: move  q/Esc: quit"
+            }
+            Mode::Browse => {
+                "n: new  e: edit  d: delete  s or /: search  Esc: clear search  q: quit"
+            }
+            Mode::Search => "Enter: keep results  Esc: clear search  ↑/↓: move",
             Mode::Form(_) => "Ctrl+S: save  Esc: cancel  Tab: next field  Shift+Tab: title",
             Mode::ConfirmDelete(_) => "y: delete  n/Esc: cancel",
         };
@@ -307,6 +378,15 @@ impl App {
     }
 
     fn render_browser(&mut self, frame: &mut Frame, area: Rect) {
+        let searching = matches!(self.mode, Mode::Search);
+        let area = if searching || !self.query.is_empty() {
+            let [search_area, rest] =
+                Layout::vertical([Constraint::Length(3), Constraint::Min(0)]).areas(area);
+            render_field(frame, search_area, "Search", &self.query, searching);
+            rest
+        } else {
+            area
+        };
         let [list_area, preview_area] =
             Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
                 .areas(area);
@@ -316,8 +396,13 @@ impl App {
             .iter()
             .map(|s| ListItem::new(s.title.as_str()))
             .collect();
+        let list_title = if self.query.is_empty() {
+            "ssnap".to_string()
+        } else {
+            format!("ssnap ({} found)", self.snippets.len())
+        };
         let list = List::new(items)
-            .block(panel("ssnap", true))
+            .block(panel(&list_title, true))
             .highlight_style(theme::selected())
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(list, list_area, &mut self.list_state);
@@ -327,8 +412,11 @@ impl App {
             .selected()
             .and_then(|i| self.snippets.get(i))
         {
-            Some(snippet) => snippet.body.as_str(),
-            None => "No snippets yet. Press n to create one.",
+            Some(snippet) => Cow::Borrowed(snippet.body.as_str()),
+            None if self.query.is_empty() => {
+                Cow::Borrowed("No snippets yet. Press n to create one.")
+            }
+            None => Cow::Owned(format!("No snippets match \"{}\".", self.query.text())),
         };
         frame.render_widget(
             Paragraph::new(preview)
@@ -337,6 +425,14 @@ impl App {
             preview_area,
         );
     }
+}
+
+/// Whether the snippet's title or body contains `query`, ignoring case.
+/// `query` must already be lowercase.
+fn matches_query(snippet: &Snippet, query: &str) -> bool {
+    query.is_empty()
+        || snippet.title.to_lowercase().contains(query)
+        || snippet.body.to_lowercase().contains(query)
 }
 
 fn panel(title: &str, focused: bool) -> Block<'_> {
@@ -678,6 +774,212 @@ mod tests {
         terminal
             .backend_mut()
             .assert_cursor_position(Position::new(38, 9));
+    }
+
+    fn sample_app() -> App {
+        let mut app = app();
+        create_snippet(&mut app, "Alpha", &["Foo"]);
+        create_snippet(&mut app, "beta", &["BAR"]);
+        create_snippet(&mut app, "gamma", &["baz"]);
+        app
+    }
+
+    fn search(app: &mut App, query: &str) {
+        tap(app, KeyCode::Char('/'));
+        type_text(app, query);
+    }
+
+    fn titles(app: &App) -> Vec<&str> {
+        app.snippets.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    #[test]
+    fn search_matches_titles_and_bodies_ignoring_case() {
+        let mut app = sample_app();
+
+        search(&mut app, "ALPHA");
+        assert_eq!(titles(&app), ["Alpha"]);
+        tap(&mut app, KeyCode::Esc);
+        assert_eq!(titles(&app), ["Alpha", "beta", "gamma"]);
+
+        search(&mut app, "bar");
+        assert_eq!(titles(&app), ["beta"]);
+        tap(&mut app, KeyCode::Esc);
+
+        search(&mut app, "ba");
+        assert_eq!(titles(&app), ["beta", "gamma"]);
+    }
+
+    #[test]
+    fn search_is_case_insensitive_for_non_ascii_text() {
+        let mut app = app();
+        create_snippet(&mut app, "Ärger", &["x"]);
+        create_snippet(&mut app, "other", &["y"]);
+
+        search(&mut app, "ärger");
+        assert_eq!(titles(&app), ["Ärger"]);
+        tap(&mut app, KeyCode::Esc);
+        search(&mut app, "ÄRGER");
+        assert_eq!(titles(&app), ["Ärger"]);
+    }
+
+    #[test]
+    fn search_opens_with_slash_even_with_shift_held_and_with_s() {
+        // Nordic layouts type `/` as Shift+7, so Shift may accompany the key.
+        let mut app = app();
+        press(&mut app, KeyCode::Char('/'), KeyModifiers::SHIFT);
+        assert!(matches!(app.mode, Mode::Search));
+
+        tap(&mut app, KeyCode::Esc);
+        tap(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.mode, Mode::Search));
+    }
+
+    #[test]
+    fn search_results_update_as_you_type_and_select_the_first_match() {
+        let mut app = sample_app();
+
+        search(&mut app, "a");
+        assert_eq!(titles(&app), ["Alpha", "beta", "gamma"]);
+        tap(&mut app, KeyCode::Down);
+        assert_eq!(app.list_state.selected(), Some(1));
+
+        type_text(&mut app, "m");
+        assert_eq!(titles(&app), ["gamma"]);
+        assert_eq!(app.list_state.selected(), Some(0));
+
+        tap(&mut app, KeyCode::Backspace);
+        assert_eq!(titles(&app), ["Alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn enter_keeps_the_filter_and_escape_clears_it_before_quitting() {
+        let mut app = sample_app();
+        search(&mut app, "bar");
+
+        tap(&mut app, KeyCode::Enter);
+        assert!(matches!(app.mode, Mode::Browse));
+        assert_eq!(titles(&app), ["beta"]);
+
+        tap(&mut app, KeyCode::Esc);
+        assert!(app.query.is_empty());
+        assert_eq!(app.snippets.len(), 3);
+        assert!(!app.should_quit);
+
+        tap(&mut app, KeyCode::Esc);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn no_matches_shows_a_message_and_disables_edit_and_delete() {
+        let mut app = sample_app();
+        search(&mut app, "zzz");
+        tap(&mut app, KeyCode::Enter);
+
+        assert!(app.snippets.is_empty());
+        assert_eq!(app.list_state.selected(), None);
+        assert!(text_of(&screen(&mut app, 80, 12)).contains("No snippets match \"zzz\""));
+
+        tap(&mut app, KeyCode::Char('e'));
+        tap(&mut app, KeyCode::Char('d'));
+        assert!(matches!(app.mode, Mode::Browse));
+    }
+
+    #[test]
+    fn saving_a_snippet_hidden_by_the_filter_clears_it() {
+        let mut app = sample_app();
+        search(&mut app, "bar");
+        tap(&mut app, KeyCode::Enter);
+
+        create_snippet(&mut app, "delta", &["x"]);
+
+        assert!(app.query.is_empty());
+        assert_eq!(app.snippets.len(), 4);
+        assert_eq!(app.selected_snippet().unwrap().title, "delta");
+    }
+
+    #[test]
+    fn editing_a_snippet_that_still_matches_keeps_the_filter() {
+        let mut app = sample_app();
+        search(&mut app, "bar");
+        tap(&mut app, KeyCode::Enter);
+
+        tap(&mut app, KeyCode::Char('e'));
+        type_text(&mut app, "!");
+        save(&mut app);
+
+        assert_eq!(app.query.text(), "bar");
+        assert_eq!(titles(&app), ["beta"]);
+    }
+
+    #[test]
+    fn search_box_shows_the_query_and_result_count() {
+        let mut app = sample_app();
+        search(&mut app, "bar");
+
+        let text = text_of(&screen(&mut app, 80, 12));
+        assert!(text.contains("Search"));
+        assert!(text.contains("1 found"));
+    }
+
+    #[test]
+    fn database_errors_are_reported_without_losing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.db");
+        let mut app = App::new(Store::open(&path).unwrap());
+        create_snippet(&mut app, "keep", &["body"]);
+
+        // Break the database behind the app's back.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE snippets")
+            .unwrap();
+
+        // A failed save reports the error and keeps the typed text.
+        tap(&mut app, KeyCode::Char('e'));
+        type_text(&mut app, "!");
+        save(&mut app);
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Could not save snippet"))
+        );
+        let Mode::Form(form) = &app.mode else {
+            panic!("the form should stay open after a failed save");
+        };
+        assert_eq!(form.body.text(), "body!");
+        tap(&mut app, KeyCode::Esc);
+        assert_eq!(app.status, None);
+
+        // A failed delete keeps the snippet on screen.
+        tap(&mut app, KeyCode::Char('d'));
+        tap(&mut app, KeyCode::Char('y'));
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Could not delete snippet"))
+        );
+        assert_eq!(titles(&app), ["keep"]);
+
+        // A failed reload keeps the current list.
+        app.reload(None);
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Could not load snippets"))
+        );
+        assert_eq!(titles(&app), ["keep"]);
+    }
+
+    #[test]
+    fn error_message_is_shown_in_the_footer_until_the_next_key() {
+        let mut app = app();
+        tap(&mut app, KeyCode::Char('n'));
+        save(&mut app);
+        assert!(text_of(&screen(&mut app, 80, 8)).contains("Title cannot be empty"));
+
+        type_text(&mut app, "x");
+        assert_eq!(app.status, None);
     }
 
     #[test]

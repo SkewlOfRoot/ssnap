@@ -33,8 +33,13 @@ The database is `snippets.db` in the platform's user data directory under
    they remain available after restarting.
 3. **Editing and deletion (done):** Edit multiline snippets in the TUI with
    cursor movement, cancel edits without saving, and confirm before deleting.
-4. **Search and reliability:** Filter by title or content case-insensitively
-   and clearly report database errors.
+4. **Search and reliability (done):** Filter by title or content
+   case-insensitively and clearly report database errors.
+   - `/` or `s` starts a live search (`s` works on any keyboard layout), `Enter`
+     keeps the results, and `Esc` clears them.
+   - A failed save keeps the form open with the typed text; a failed delete or
+     load keeps the current list. Errors show in the footer until the next key.
+   - Startup failures print the database path and the reason, then exit.
 
 ## Out of scope for the MVP
 

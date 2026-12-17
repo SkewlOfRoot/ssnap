@@ -3,7 +3,7 @@ mod db;
 mod editor;
 mod theme;
 
-use std::{env, error::Error, fs, io, path::PathBuf};
+use std::{env, error::Error, fs, io, path::PathBuf, process::ExitCode};
 
 use app::App;
 use db::Store;
@@ -21,10 +21,26 @@ fn database_path() -> io::Result<PathBuf> {
     Ok(dir.join("snippets.db"))
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<(), Box<dyn Error>> {
+    let path = database_path()?;
     // Open the database before entering the TUI so failures print normally.
-    let store = Store::open(&database_path()?)?;
+    let store = Store::open(&path).map_err(|e| {
+        format!(
+            "could not open the snippet database at {}: {e}",
+            path.display()
+        )
+    })?;
     // `ratatui::run` restores the terminal on exit, errors, and panics.
     ratatui::run(|terminal| App::new(store).run(terminal))?;
     Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ssnap: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
