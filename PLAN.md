@@ -40,7 +40,12 @@ The database is `snippets.db` in the platform's user data directory under
    - A failed save keeps the form open with the typed text; a failed delete or
      load keeps the current list. Errors show in the footer until the next key.
    - Startup failures print the database path and the reason, then exit.
+5. **Clipboard (done):** Copy the selected snippet's body with `c` (or `y`) and
+   confirm it in the footer. Failures, such as no clipboard being available,
+   are reported instead of ignored.
+   - On Linux the copied text is served by the running ssnap process (X11 and
+     Wayland), so it may disappear on exit if no clipboard manager is running.
 
 ## Out of scope for the MVP
 
-Tags, clipboard support, syntax highlighting, and import/export.
+Tags, syntax highlighting, and import/export.

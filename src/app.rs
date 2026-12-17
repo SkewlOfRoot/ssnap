@@ -8,6 +8,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph},
 };
 
+use crate::clipboard::{Clipboard, SystemClipboard};
 use crate::db::{Snippet, Store};
 use crate::editor::TextBuffer;
 use crate::theme;
@@ -119,24 +120,34 @@ enum Mode {
 
 pub struct App {
     store: Store,
+    clipboard: Box<dyn Clipboard>,
     /// Snippets matching `query`, in display order.
     snippets: Vec<Snippet>,
     query: TextBuffer,
     list_state: ListState,
     mode: Mode,
+    /// Error shown in the footer until the next key press.
     status: Option<String>,
+    /// Confirmation shown in the footer until the next key press.
+    notice: Option<String>,
     should_quit: bool,
 }
 
 impl App {
     pub fn new(store: Store) -> Self {
+        Self::with_clipboard(store, Box::new(SystemClipboard::default()))
+    }
+
+    fn with_clipboard(store: Store, clipboard: Box<dyn Clipboard>) -> Self {
         let mut app = Self {
             store,
+            clipboard,
             snippets: Vec::new(),
             query: TextBuffer::new(),
             list_state: ListState::default(),
             mode: Mode::Browse,
             status: None,
+            notice: None,
             should_quit: false,
         };
         app.reload(None);
@@ -231,6 +242,7 @@ impl App {
         }
         // A message stays visible until the next key press.
         self.status = None;
+        self.notice = None;
         let action = match &mut self.mode {
             Mode::Form(form) => form.handle_key(key),
             Mode::ConfirmDelete(id) => {
@@ -272,6 +284,7 @@ impl App {
                     self.mode = Mode::Form(Form::edit(snippet));
                 }
             }
+            KeyCode::Char('c' | 'y') => self.copy_selected_body(),
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(snippet) = self.selected_snippet() {
                     self.mode = Mode::ConfirmDelete(snippet.id);
@@ -280,6 +293,20 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             _ => {}
+        }
+    }
+
+    fn copy_selected_body(&mut self) {
+        let Some(snippet) = self
+            .list_state
+            .selected()
+            .and_then(|i| self.snippets.get(i))
+        else {
+            return;
+        };
+        match self.clipboard.set_text(&snippet.body) {
+            Ok(()) => self.notice = Some(format!("Copied \"{}\" to the clipboard", snippet.title)),
+            Err(e) => self.status = Some(format!("Could not copy to the clipboard: {e}")),
         }
     }
 
@@ -350,18 +377,19 @@ impl App {
 
         let hint = match &self.mode {
             Mode::Browse if self.query.is_empty() => {
-                "n: new  e: edit  d: delete  s or /: search  ↑/↓ j/k: move  q/Esc: quit"
+                "n: new  e: edit  c: copy  d: delete  s or /: search  q/Esc: quit"
             }
             Mode::Browse => {
-                "n: new  e: edit  d: delete  s or /: search  Esc: clear search  q: quit"
+                "n: new  e: edit  c: copy  d: delete  s or /: search  Esc: clear  q: quit"
             }
             Mode::Search => "Enter: keep results  Esc: clear search  ↑/↓: move",
             Mode::Form(_) => "Ctrl+S: save  Esc: cancel  Tab: next field  Shift+Tab: title",
             Mode::ConfirmDelete(_) => "y: delete  n/Esc: cancel",
         };
-        let footer_text = match &self.status {
-            Some(message) => Paragraph::new(message.as_str()).style(theme::error()),
-            None => Paragraph::new(hint).style(theme::hint()),
+        let footer_text = match (&self.status, &self.notice) {
+            (Some(message), _) => Paragraph::new(message.as_str()).style(theme::error()),
+            (None, Some(message)) => Paragraph::new(message.as_str()).style(theme::success()),
+            (None, None) => Paragraph::new(hint).style(theme::hint()),
         };
         frame.render_widget(footer_text, footer);
 
@@ -532,6 +560,8 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use super::*;
 
     fn app() -> App {
@@ -782,6 +812,96 @@ mod tests {
         create_snippet(&mut app, "beta", &["BAR"]);
         create_snippet(&mut app, "gamma", &["baz"]);
         app
+    }
+
+    #[derive(Default)]
+    struct FakeClipboard {
+        copied: Rc<RefCell<Vec<String>>>,
+        error: Option<String>,
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn set_text(&mut self, text: &str) -> Result<(), String> {
+            if let Some(error) = &self.error {
+                return Err(error.clone());
+            }
+            self.copied.borrow_mut().push(text.to_string());
+            Ok(())
+        }
+    }
+
+    fn app_with_fake_clipboard() -> (App, Rc<RefCell<Vec<String>>>) {
+        let clipboard = FakeClipboard::default();
+        let copied = Rc::clone(&clipboard.copied);
+        let app = App::with_clipboard(Store::open_in_memory().unwrap(), Box::new(clipboard));
+        (app, copied)
+    }
+
+    #[test]
+    fn c_copies_the_selected_body_exactly_and_confirms() {
+        let (mut app, copied) = app_with_fake_clipboard();
+        create_snippet(&mut app, "greeting", &["fn hi() {", "    1", "}"]);
+
+        tap(&mut app, KeyCode::Char('c'));
+
+        assert_eq!(*copied.borrow(), ["fn hi() {\n    1\n}"]);
+        assert!(text_of(&screen(&mut app, 80, 8)).contains("Copied \"greeting\""));
+        tap(&mut app, KeyCode::Down);
+        assert_eq!(app.notice, None);
+    }
+
+    #[test]
+    fn y_copies_the_snippet_that_is_currently_selected() {
+        let (mut app, copied) = app_with_fake_clipboard();
+        create_snippet(&mut app, "a", &["first"]);
+        create_snippet(&mut app, "b", &["second"]);
+
+        tap(&mut app, KeyCode::Char('k'));
+        tap(&mut app, KeyCode::Char('y'));
+
+        assert_eq!(*copied.borrow(), ["first"]);
+    }
+
+    #[test]
+    fn copy_does_nothing_without_a_selection() {
+        let (mut app, copied) = app_with_fake_clipboard();
+        tap(&mut app, KeyCode::Char('c'));
+
+        assert!(copied.borrow().is_empty());
+        assert_eq!(app.notice, None);
+        assert_eq!(app.status, None);
+    }
+
+    #[test]
+    fn typing_c_in_search_or_the_form_does_not_copy() {
+        let (mut app, copied) = app_with_fake_clipboard();
+        create_snippet(&mut app, "code", &["body"]);
+
+        search(&mut app, "c");
+        assert_eq!(app.query.text(), "c");
+        tap(&mut app, KeyCode::Enter);
+        tap(&mut app, KeyCode::Char('e'));
+        type_text(&mut app, "c");
+
+        assert!(copied.borrow().is_empty());
+    }
+
+    #[test]
+    fn clipboard_failures_are_reported() {
+        let clipboard = FakeClipboard {
+            error: Some("no clipboard available".into()),
+            ..FakeClipboard::default()
+        };
+        let mut app = App::with_clipboard(Store::open_in_memory().unwrap(), Box::new(clipboard));
+        create_snippet(&mut app, "x", &["y"]);
+
+        tap(&mut app, KeyCode::Char('c'));
+
+        assert_eq!(
+            app.status.as_deref(),
+            Some("Could not copy to the clipboard: no clipboard available")
+        );
+        assert_eq!(app.notice, None);
     }
 
     fn search(app: &mut App, query: &str) {

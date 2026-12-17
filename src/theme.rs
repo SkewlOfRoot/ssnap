@@ -9,6 +9,7 @@ pub const COMMENT: Color = Color::Rgb(0x62, 0x72, 0xa4);
 pub const PURPLE: Color = Color::Rgb(0xbd, 0x93, 0xf9);
 pub const PINK: Color = Color::Rgb(0xff, 0x79, 0xc6);
 pub const RED: Color = Color::Rgb(0xff, 0x55, 0x55);
+pub const GREEN: Color = Color::Rgb(0x50, 0xfa, 0x7b);
 
 /// Base style applied to the whole screen.
 pub fn base() -> Style {
@@ -43,4 +44,8 @@ pub fn selected() -> Style {
 
 pub fn error() -> Style {
     Style::new().fg(RED).bg(BACKGROUND)
+}
+
+pub fn success() -> Style {
+    Style::new().fg(GREEN).bg(BACKGROUND)
 }
